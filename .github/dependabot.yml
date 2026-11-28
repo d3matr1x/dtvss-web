@@ -2,7 +2,8 @@
 # https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
 # Notes:
-#   - "pip" covers requirements.txt and requirements-lock.txt at the repo root.
+#   - "pip" covers requirements.in and the two pip-compile outputs generated
+#     from it (requirements.txt, requirements-lock.txt) at the repo root.
 #   - "github-actions" keeps the security CI workflow current.
 #   - Weekly cadence on Mondays keeps PR noise predictable.
 #   - Major-version bumps for Flask are ignored here so a breaking 4.x

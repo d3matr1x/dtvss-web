@@ -1,0 +1,81 @@
+# Top-level dependencies and the reasons for each pin. Edit THIS file, then
+# regenerate both compiled files (Python 3.12):
+#
+#   pip-compile --no-strip-extras --output-file=requirements.txt requirements.in
+#   pip-compile --generate-hashes --no-strip-extras --output-file=requirements-lock.txt requirements.in
+#
+# requirements.txt       every package with an exact pin. Railpack installs
+#                        this, so production gets the same versions CI tests.
+# requirements-lock.txt  the same pins plus hashes. CI installs it with
+#                        --require-hashes; security.yml fails if the two drift.
+#
+flask==3.1.3
+flask-cors==6.0.5
+flask-limiter==4.1.1
+gunicorn==26.0.0
+sentry-sdk[flask]==2.62.0    # error monitoring + CAA violation alerts
+
+# Security hardening — pins added per PENTEST_REPORT findings
+defusedxml==0.7.1          # CRIT-01: XXE-safe XML parsing (HARD REQUIREMENT)
+
+# Application-layer encryption for customer database (Tier 2, ADR D14).
+# Records in customers.json are stored as Fernet ciphertext rather than
+# plaintext on the Railway volume. Defends against anyone with read access
+# to the volume but not the CUSTOMERS_ENCRYPTION_KEY env var (Railway
+# employees, account compromises that don't reach the running Flask
+# process, backups restored to a wrong context). Does NOT defend against
+# code execution inside the Flask process itself.
+#
+# Version pin rationale:
+#   - `cryptography` is from the PyCA / OpenSSL team and follows strict
+#     semver; the lockfile (requirements-lock.txt) pins the exact version
+#     with hashes for supply-chain integrity.
+#   - >= 46.0.5 because CVE-2026-26007 (high severity, CVSS 8.2) affects
+#     all earlier versions in our intended range (42-45). The CVE is a
+#     subgroup-validation bug in SECT (binary) elliptic curves. DTVSS
+#     itself is not exploitable by this because Fernet uses symmetric
+#     crypto (AES-128-CBC + HMAC-SHA256) and we don't touch SECT curves,
+#     but the CI policy correctly blocks adding a known-vulnerable
+#     dependency regardless of whether we call the affected functions.
+#   - < 49 widened from < 47 on 2026-05-18. Cryptography 48.0 removed
+#     SECT curves entirely - this is a hardening change that aligns with
+#     our exposure: we never used them. Cryptography 47.0 + 48.0 also
+#     drop OpenSSL 1.1.x support (3.0.0+ required); Railway's Python 3.12
+#     base image already ships OpenSSL 3.x so this is a no-op for us.
+#     Upper bound retained at < 49 to require deliberate review for the
+#     next major.
+#   - >= 50.0.0, < 51 raised on 2026-11-28 for CVE-2026-69247
+#     (GHSA-g6cj-pr64-35w5): PKCS7 decrypt oracle via distinguishable
+#     error/timing. DTVSS doesn't use PKCS7 (Fernet only), so not
+#     exploitable here, but CI policy blocks known-vulnerable versions.
+cryptography>=50.0.0,<51
+
+# Dependency pin rationale (per Fix #7 in PATCHES_v2.md):
+#
+#   flask==3.1.3      — CVE-2026-27205: missing Vary: Cookie header on
+#                        some session access patterns. DTVSS has no
+#                        sessions today, but the fix is free.
+#
+#   flask-cors==6.0.5 — 6.0.x fixed CVE-2024-6839/-6844/-6866:
+#                        three CORS path-matching bugs (case-insensitive
+#                        match, '+' decoded to space, longer-pattern
+#                        precedence). DTVSS uses flask-cors as its origin
+#                        allowlist, so these directly affect us.
+
+# Redis backend for Flask-Limiter on Railway (RAIL-02).
+# Railway's private networking is IPv6; redis>=5.0 handles this natively.
+# If REDIS_URL isn't set, Flask-Limiter falls back to memory:// (per-worker,
+# resets on restart) — safe for local dev, not production.
+redis>=8.0.0
+
+# urllib3 — DNS-pinned HTTPS for SSRF guard in security.py.
+# The stdlib urllib.request does its own DNS resolution at connection time,
+# which left a TOCTOU window between validate_external_url's resolution and
+# urlopen's connect. CodeQL alert #20 (py/partial-ssrf) flagged this.
+# urllib3.connection.HTTPSConnection takes server_hostname (SNI) and
+# assert_hostname (cert validation) as separate kwargs, so we connect to
+# the validator-returned IP while TLS still validates against the hostname.
+# 2.8.0 (2026-11-28): CVE-2026-97687/97688/97689. 97689 (unbounded
+# chunk-size buffering in streaming reads) applies to safe_fetch_bytes,
+# which calls resp.stream() on upstream responses.
+urllib3==2.8.0          # CVE-2026-21441/44432: decompression-bomb fix

@@ -51,10 +51,9 @@ jobs:
         run: pip-audit --strict -r requirements.txt
 
       - name: Audit lockfile
-        # The hashed lockfile is what production actually installs, so
-        # audit it independently. If the two diverge (e.g. someone bumped
-        # requirements.txt without regenerating the lockfile), this job
-        # surfaces the inconsistency.
+        # requirements.txt (what Railpack installs) and the hashed lockfile
+        # carry the same pins; the lockfile-drift job enforces that. Audit
+        # both anyway so a divergence can't hide a vulnerable version.
         run: pip-audit --strict -r requirements-lock.txt
 
   # ---------------------------------------------------------------------
@@ -101,10 +100,10 @@ jobs:
       - name: Install pip-tools
         run: python -m pip install --upgrade pip pip-tools
 
-      - name: Verify lockfile is in sync with requirements.txt
+      - name: Verify lockfile is in sync with requirements.in
         # Regenerate the lockfile and diff against the checked-in version.
         # The failure mode this job catches: someone edited
-        # requirements.txt without re-running pip-compile.
+        # requirements.in without re-running pip-compile.
         #
         # DE-FLAKED (2026-06-10): the previous version resolved from
         # scratch into an empty tempfile, so ANY new compatible release
@@ -132,7 +131,7 @@ jobs:
           cp requirements-lock.txt /tmp/requirements-lock.regenerated.txt
           pip-compile --generate-hashes --no-strip-extras --quiet \
             --output-file=/tmp/requirements-lock.regenerated.txt \
-            requirements.txt
+            requirements.in
 
           # Strip leading comment-only lines (the documentation header)
           # so the diff focuses on the actual lock content.
@@ -143,12 +142,25 @@ jobs:
 
           if ! diff -u <(strip_header requirements-lock.txt) \
                        <(strip_header /tmp/requirements-lock.regenerated.txt); then
-            echo "::error::requirements-lock.txt content drift from requirements.txt"
-            echo "::error::Run: pip-compile --generate-hashes --no-strip-extras -o requirements-lock.txt requirements.txt"
+            echo "::error::requirements-lock.txt content drift from requirements.in"
+            echo "::error::Run: pip-compile --generate-hashes --no-strip-extras -o requirements-lock.txt requirements.in"
             echo "::error::Then commit both files together (preserving the header comment block)."
             exit 1
           fi
-          echo "✓ Lockfile content in sync with requirements.txt"
+          echo "✓ Lockfile content in sync with requirements.in"
+
+      - name: Verify requirements.txt pins match the lockfile
+        # Railpack installs requirements.txt; CI tests requirements-lock.txt.
+        # They must name exactly the same versions, or production runs
+        # something CI never tested.
+        run: |
+          pins() { grep -E '^[a-z]' "$1" | sed 's/ .*//' | sort; }
+          if ! diff -u <(pins requirements.txt) <(pins requirements-lock.txt); then
+            echo "::error::requirements.txt and requirements-lock.txt pin different versions"
+            echo "::error::Run: pip-compile --no-strip-extras -o requirements.txt requirements.in"
+            exit 1
+          fi
+          echo "✓ requirements.txt pins match the lockfile"
 
   # ---------------------------------------------------------------------
   # Job 4: App boot smoke test
