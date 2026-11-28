@@ -293,19 +293,18 @@ if is_managed_deploy():
         )
 
     # Rate limiting: the memory:// default keeps per-worker buckets, so with
-    # N gunicorn workers every limit is silently multiplied by N. With the
-    # current Procfile (no -w flag, WEB_CONCURRENCY unset) gunicorn runs a
-    # single worker and memory:// is merely restart-amnesiac - warn. If the
-    # deploy scales workers without Redis, that's a real integrity gap in
-    # the rate limits - refuse to start unless explicitly allowed.
+    # N gunicorn workers every limit is silently multiplied by N. railway.toml
+    # runs `--workers 4`, so without Redis that is a real integrity gap in the
+    # rate limits - refuse to start unless explicitly allowed. The worker
+    # count comes from the gunicorn command line (gunicorn_workers.py); this
+    # used to read only WEB_CONCURRENCY, which is unset on Railway, so the
+    # guard saw 1 worker and never fired.
     if not os.environ.get("REDIS_URL"):
-        try:
-            _workers = int(os.environ.get("WEB_CONCURRENCY", "1") or "1")
-        except ValueError:
-            _workers = 1
+        from gunicorn_workers import gunicorn_worker_count
+        _workers = gunicorn_worker_count()
         if _workers > 1 and not os.environ.get("DTVSS_ALLOW_MEMORY_RATELIMIT"):
             raise RuntimeError(
-                f"REDIS_URL is not set but WEB_CONCURRENCY={_workers}. "
+                f"REDIS_URL is not set but gunicorn is running {_workers} workers. "
                 "In-memory rate-limit storage is per-worker, so every "
                 "limit would be multiplied by the worker count. Provision "
                 "Redis and set REDIS_URL, or set "
@@ -313,9 +312,8 @@ if is_managed_deploy():
             )
         logging.warning(
             "REDIS_URL is not set - rate limits use in-process memory "
-            "storage (reset on every restart; per-worker if you ever "
-            "scale WEB_CONCURRENCY above 1). Fine for a single-worker "
-            "deploy; set REDIS_URL before scaling."
+            "storage (reset on every restart, and per-worker with %d "
+            "workers). Set REDIS_URL.", _workers
         )
 
 # Apply all Flask-level security hardening at once
@@ -355,6 +353,10 @@ try:
         app=app,
         default_limits=["200 per hour", "30 per minute"],
         storage_uri=os.environ.get("REDIS_URL", "memory://"),
+        # If Redis is unreachable, fall back to per-process memory limits
+        # instead of raising on every request (which would 500 the site).
+        # Flask-Limiter switches back to Redis once it recovers.
+        in_memory_fallback_enabled=True,
         strategy="fixed-window",
         headers_enabled=True,  # Adds X-RateLimit-* headers
     )

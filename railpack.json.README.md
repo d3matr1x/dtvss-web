@@ -35,6 +35,8 @@ which works reliably. Hash verification is still enforced in two places:
 ## What this costs
 
 For production deploys to Railway specifically:
+- Versions are fixed (requirements.txt pins every package, transitive ones
+  included), but hashes are not checked at build time, so:
 - No protection against a compromised PyPI mirror serving tampered
   wheels during the build
 - No protection against a PyPI account takeover that publishes a
@@ -47,23 +49,19 @@ tradeoff.
 ## When you bump a dependency
 
 ```bash
-# 1. Edit requirements.txt with the new pin
-$EDITOR requirements.txt
+# 1. Edit requirements.in (top-level pins and their rationale)
+$EDITOR requirements.in
 
-# 2. Regenerate the lockfile so CI still passes
+# 2. Regenerate both compiled files (Python 3.12)
 pip install pip-tools
-pip-compile --generate-hashes -o requirements-lock.txt requirements.txt
+pip-compile --no-strip-extras -o requirements.txt requirements.in
+pip-compile --generate-hashes --no-strip-extras -o requirements-lock.txt requirements.in
 
-# 3. Commit both files together
-git add requirements.txt requirements-lock.txt
+# 3. Commit all three together
+git add requirements.in requirements.txt requirements-lock.txt
 git commit -m "Bump <pkg> to <ver>"
 ```
 
-## Getting hash verification back
-
-If Railway fixes Railpack's custom-install quirks (or you switch
-builders), the path to full hash verification is:
-
-1. Replace this file with a version that has custom install commands
-2. Test on a branch first, not main
-3. Roll forward if the build succeeds, revert if not
+`requirements.txt` pins every package exactly, so Railpack installs the same
+versions CI tests, even though it doesn't verify hashes. CI fails if
+`requirements.txt` and `requirements-lock.txt` pin different versions.
