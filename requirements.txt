@@ -30,7 +30,7 @@ flask-cors==6.0.5
     # via -r requirements.in
 flask-limiter==4.1.1
     # via -r requirements.in
-gunicorn==26.0.0
+gunicorn==27.0.1
     # via -r requirements.in
 itsdangerous==2.2.0
     # via flask
@@ -47,9 +47,7 @@ markupsafe==3.0.4
 ordered-set==4.1.0
     # via flask-limiter
 packaging==26.4
-    # via
-    #   gunicorn
-    #   limits
+    # via limits
 pycparser==3.12
     # via cffi
 redis==8.2.0
