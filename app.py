@@ -42,6 +42,7 @@ from index_loader import (
 
 # Security module - centralized hardening
 from security import (
+    parse_kev_flag,
     apply_hardening,
     get_real_client_ip,
     validate_cve_id,
@@ -68,6 +69,7 @@ from tier2_auth import (
     tier2_ping_view,
     tier2_rate_limit_key,
     TIER2_RATE_LIMIT,
+    TIER2_IP_RATE_LIMIT,
 )
 
 # Tier 2 RSS feed generation (Stage 3). Same decorator + rate-limit key
@@ -85,6 +87,8 @@ from tier2_rss import tier2_rss_feed_view
 # requests get full performance traces (cheaper). Increase to 1.0 if you
 # want every request profiled. send_default_pii=False is the conservative
 # choice - prevents Sentry from auto-collecting request bodies / IP.
+from log_redaction import scrub_sentry_event as _scrub_sentry_event
+
 SENTRY_DSN = os.environ.get("SENTRY_DSN", "")
 if SENTRY_DSN:
     import sentry_sdk
@@ -98,6 +102,10 @@ if SENTRY_DSN:
         environment=os.environ.get("RAILWAY_ENVIRONMENT", "production"),
         release=os.environ.get("RAILWAY_GIT_COMMIT_SHA", "unknown"),
         send_default_pii=False,
+        # Tier 2 feed tokens live in the URL path; strip them from error and
+        # performance events (see log_redaction.py).
+        before_send=_scrub_sentry_event,
+        before_send_transaction=_scrub_sentry_event,
     )
 
 app = Flask(__name__, static_folder=None)  # MED-04: no wildcard static serving
@@ -1137,7 +1145,6 @@ def score():
         B = validate_float_param(data["B"], "B", *_PARAM_BOUNDS["B"][:2])
         L = validate_float_param(data["L"], "L", *_PARAM_BOUNDS["L"][:2])
         H = validate_float_param(data["H"], "H", *_PARAM_BOUNDS["H"][:2])
-        kev = bool(data.get("kev", False))
     except ValueError:
         # Identify which param failed by re-validating with abort-on-first.
         # Keeps the response message constructed from our own (safe) bounds
@@ -1159,7 +1166,16 @@ def score():
             "hint": f"{desc} must be a finite number in [{lo}, {hi}]",
         }), 400
 
+    try:
+        kev = parse_kev_flag(data.get("kev", False))
+    except ValueError:
+        return jsonify({
+            "error": "Invalid 'kev' parameter",
+            "hint": "kev must be true or false (or 1 / 0)",
+        }), 400
+
     return jsonify(compute_dtvss(B, L, H, kev))
+
 
 
 # -----------------------------------------------------------------------------
@@ -1209,6 +1225,7 @@ def turnstile_config():
 # validation. See ADR 002-stage2-rss-auth-middleware.md decision D10.
 @app.route("/tier2/ping/<token>")
 @limiter.limit(TIER2_RATE_LIMIT, key_func=tier2_rate_limit_key)
+@limiter.limit(TIER2_IP_RATE_LIMIT, key_func=get_real_client_ip)
 @require_tier2
 def tier2_ping():
     # NB: NO `token` parameter. @require_tier2 pops the token from kwargs
@@ -1228,6 +1245,7 @@ def tier2_ping():
 # g.customer). See ADR 003-stage3-rss-feed-generation.md.
 @app.route("/rss/feed/<token>.xml")
 @limiter.limit(TIER2_RATE_LIMIT, key_func=tier2_rate_limit_key)
+@limiter.limit(TIER2_IP_RATE_LIMIT, key_func=get_real_client_ip)
 @require_tier2
 def tier2_rss_feed():
     # Same view-signature contract as tier2_ping: NO `token` parameter.
