@@ -355,6 +355,10 @@ try:
         app=app,
         default_limits=["200 per hour", "30 per minute"],
         storage_uri=os.environ.get("REDIS_URL", "memory://"),
+        # If Redis is unreachable, fall back to per-process memory limits
+        # instead of raising on every request (which would 500 the site).
+        # Flask-Limiter switches back to Redis once it recovers.
+        in_memory_fallback_enabled=True,
         strategy="fixed-window",
         headers_enabled=True,  # Adds X-RateLimit-* headers
     )
