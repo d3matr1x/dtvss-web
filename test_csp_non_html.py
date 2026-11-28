@@ -57,11 +57,20 @@ def test_html_csp_still_sets_no_fallback_directives(client):
 def test_html_csp_does_not_allow_all_of_cdnjs(client):
     csp = client.get("/page").headers["Content-Security-Policy"]
     script_src = _directives(csp)["script-src"].split()
-    assert "https://cdnjs.cloudflare.com" not in script_src
-    assert "https://cdnjs.cloudflare.com/" not in script_src
+    from urllib.parse import urlsplit
+
     for src in script_src:
-        if "cdnjs.cloudflare.com" in src:
-            assert src.endswith(".js"), f"cdnjs source must be an exact file: {src}"
+        if src.startswith("'") or src.endswith(":"):
+            continue  # keywords ('self', 'nonce-...') and schemes (data:)
+        # CSP host sources may omit the scheme; parse them as URLs either way
+        # and compare the hostname exactly, not by substring.
+        parts = urlsplit(src if "://" in src else f"https://{src}")
+        host = parts.hostname or ""
+        assert not (host.startswith("*.") and "cdnjs.cloudflare.com".endswith(host[1:])), (
+            f"wildcard source would allow all of cdnjs: {src}")
+        if host == "cdnjs.cloudflare.com":
+            assert parts.path.endswith(".js"), (
+                f"cdnjs source must be an exact file, not a host or directory: {src}")
 
 
 def test_every_cdnjs_script_in_static_html_is_allowed(client):
