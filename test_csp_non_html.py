@@ -50,3 +50,33 @@ def test_html_csp_still_sets_no_fallback_directives(client):
     d = _directives(client.get("/page").headers["Content-Security-Policy"])
     for name in ("frame-ancestors", "base-uri", "form-action"):
         assert name in d, name
+
+
+# --- HTML CSP: cdnjs limited to the exact files calculator.html loads ------
+
+def test_html_csp_does_not_allow_all_of_cdnjs(client):
+    csp = client.get("/page").headers["Content-Security-Policy"]
+    script_src = _directives(csp)["script-src"].split()
+    assert "https://cdnjs.cloudflare.com" not in script_src
+    assert "https://cdnjs.cloudflare.com/" not in script_src
+    for src in script_src:
+        if "cdnjs.cloudflare.com" in src:
+            assert src.endswith(".js"), f"cdnjs source must be an exact file: {src}"
+
+
+def test_every_cdnjs_script_in_static_html_is_allowed(client):
+    """If calculator.html changes its React URLs, CSP must change with it."""
+    import pathlib
+    import re
+    csp = client.get("/page").headers["Content-Security-Policy"]
+    allowed = set(_directives(csp)["script-src"].split())
+    used = set()
+    for html in pathlib.Path("static").glob("*.html"):
+        used |= set(re.findall(r'src="(https://cdnjs\.cloudflare\.com/[^"]+)"', html.read_text()))
+    assert used, "expected calculator.html to load React from cdnjs"
+    assert used <= allowed, f"not in CSP: {used - allowed}"
+
+
+@pytest.mark.parametrize("path", ["/page", "/robots.txt"])
+def test_coop_set(client, path):
+    assert client.get(path).headers["Cross-Origin-Opener-Policy"] == "same-origin"

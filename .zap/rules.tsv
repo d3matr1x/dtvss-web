@@ -79,6 +79,18 @@
 # Scoped to this one URL; 90004 still fires on every other path.
 90004	OUTOFSCOPE	.*/\.well-known/security\.txt$
 
+# CWE-264: Cross-Domain Misconfiguration (rule 10098) on cdn-cgi
+# Verified 2026-11-28: the only instance is Access-Control-Allow-Origin: *
+# on Cloudflare's /cdn-cgi/challenge-platform/scripts/jsd/main.js, a
+# public script Cloudflare injects. Our origin sets no wildcard CORS
+# (flask-cors allowlist from DTVSS_CORS_ORIGINS). Scoped to cdn-cgi only.
+10098	OUTOFSCOPE	.*/cdn-cgi/.*
+
+# CWE-1275: Cookie with SameSite=None (rule 10054) on cdn-cgi
+# Verified 2026-11-28: the cookie is Cloudflare's cf_clearance, set by its
+# challenge platform. Our app sets no cookies. Scoped to cdn-cgi only.
+10054	OUTOFSCOPE	.*/cdn-cgi/.*
+
 
 # -----------------------------------------------------------------------------
 # CSP false positives on origin pages
@@ -168,6 +180,23 @@
 # Cloudflare cache hit on a public favicon is not an information leak.
 # Scoped with OUTOFSCOPE: dropped on favicon only, still WARN elsewhere.
 10050	OUTOFSCOPE	.*/favicon\.ico$
+
+# CWE-615: Information Disclosure - Suspicious Comments (rule 10027)
+# Verified 2026-11-28: all hits are developer comments in our inline JS
+# matching words like SELECT, QUERY, BUG, USER, FROM (e.g. "MDM select",
+# "query string fragment"). No credentials, hosts or internal paths.
+# INFO keeps them in the HTML/JSON reports without opening issues.
+10027	INFO	(Information Disclosure - Suspicious Comments)
+
+# Known and accepted, deliberately left at WARN so they stay visible:
+#  - 90003 Sub Resource Integrity Attribute Missing and 10017 Cross-Domain
+#    JavaScript Source File Inclusion, both for Turnstile's api.js.
+#    Cloudflare updates that file in place, so a pinned SRI hash would
+#    break Turnstile; it is constrained by nonce + CSP host instead. Left
+#    at WARN so any OTHER third-party script without SRI is still flagged.
+#  - 90004 Cross-Origin-Embedder-Policy missing. COEP require-corp would
+#    block Turnstile and Google Fonts; we don't need crossOriginIsolated.
+#    Shares rule ID 90004 with CORP/COOP, so it can't be suppressed alone.
 
 
 # -----------------------------------------------------------------------------

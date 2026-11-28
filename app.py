@@ -486,6 +486,17 @@ def security_txt_legacy():
     return redirect("/.well-known/security.txt", code=301)
 
 
+@app.route("/favicon.ico")
+def favicon_ico():
+    # Browsers and scanners request /favicon.ico regardless of <link rel=icon>;
+    # the file lives at /img/favicon.ico. Serving it here stops a 404 on
+    # every first visit (ZAP's 2026-11-28 scan hit it 7 times).
+    resp = send_from_directory(os.path.join(STATIC_DIR, "img"), "favicon.ico",
+                               mimetype="image/vnd.microsoft.icon")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
 @app.route("/.well-known/pgp-key.txt")
 def pgp_key_txt():
     # Public PGP key referenced by the Encryption: field in security.txt.
