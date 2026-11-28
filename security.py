@@ -809,8 +809,12 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
         # ~560-572 below).
         is_html = response.mimetype == "text/html"
         if not is_html:
+            # form-action does not fall back to default-src, so it must be
+            # set explicitly (ZAP 10055 "Failure to Define Directive with No
+            # Fallback" on sitemap.xml / robots.txt).
             response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                "form-action 'none'"
             )
         else:
             nonce = getattr(g, "csp_nonce", "")
