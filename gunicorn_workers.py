@@ -36,7 +36,9 @@ def _workers_from_args(args: Sequence[str]) -> int | None:
             try:
                 found = int(value)  # last occurrence wins, as in argparse
             except ValueError:
-                pass
+                # Ignore an invalid --workers value and keep scanning for a
+                # valid later one; the caller falls back to env/defaults.
+                continue
     return found
 
 
