@@ -1,10 +1,24 @@
 # OWASP ZAP Baseline Rules - Custom Tuning
 # =========================================
 #
-# Format: TSV (tab-separated). Three columns:
-#   1. Rule ID    (numeric ZAP plugin ID)
-#   2. Action     (IGNORE | INFO | WARN | FAIL)
-#   3. URL regex  (optional - applies rule to matching URLs only)
+# Format: TSV (tab-separated). Exactly three columns, all REQUIRED. ZAP
+# refuses to load the whole file (and the scan exits 3) if any rule line
+# has fewer than three tab-separated fields.
+#   1. Rule ID    (numeric ZAP plugin ID, or * for all rules)
+#   2. Action     (IGNORE | INFO | WARN | FAIL | OUTOFSCOPE)
+#   3. For IGNORE/INFO/WARN/FAIL: the rule name, for humans only. ZAP
+#      ignores it. It is NOT a URL filter: an IGNORE line applies to
+#      every URL.
+#      For OUTOFSCOPE: a URL regex. Alerts from this rule on matching
+#      URLs are dropped; the rule still fires everywhere else. This is
+#      the only way to scope a rule to some URLs.
+#
+# 2026-11-28: the cdn-cgi, security.txt/robots.txt and favicon entries
+# below were written as IGNORE/INFO with a URL regex in column 3. ZAP
+# treated those as global, so e.g. missing HSTS or nosniff on our own
+# origin would not have been reported. They are now OUTOFSCOPE. Two INFO
+# lines had only two columns, which made ZAP reject the file: every
+# nightly scan from at least 2026-06-18 failed without scanning.
 #
 # Action semantics:
 #   IGNORE  - completely suppress the rule, never reports
@@ -42,19 +56,40 @@
 
 # CWE-693: Cross-Origin-Resource-Policy missing (rule 90004)
 # Suppressed on cdn-cgi paths only - confirmed present on our origin.
-90004	IGNORE	(.*/cdn-cgi/.*)
+90004	OUTOFSCOPE	.*/cdn-cgi/.*
 
 # CWE-693: Strict-Transport-Security missing (rule 10035)
 # Suppressed on cdn-cgi paths only - confirmed present on our origin.
-10035	IGNORE	(.*/cdn-cgi/.*)
+10035	OUTOFSCOPE	.*/cdn-cgi/.*
 
 # CWE-693: Permissions-Policy not set (rule 10063)
 # Suppressed on cdn-cgi paths only - confirmed present on our origin.
-10063	IGNORE	(.*/cdn-cgi/.*)
+10063	OUTOFSCOPE	.*/cdn-cgi/.*
 
 # CWE-693: X-Content-Type-Options missing (rule 10021)
 # Suppressed on cdn-cgi paths only - confirmed present on our origin.
-10021	IGNORE	(.*/cdn-cgi/.*)
+10021	OUTOFSCOPE	.*/cdn-cgi/.*
+
+# CWE-693: Cross-Origin-Resource-Policy missing on security.txt (rule 90004)
+# /.well-known/security.txt is served by Cloudflare's edge, not our app.
+# Verified 2026-11-28: the live file is alphabetised with comments
+# stripped (differs from static/security.txt) and carries none of our
+# after_request headers (no CSP, CORP, Permissions-Policy). CORP is
+# irrelevant for a public text file meant to be read from anywhere.
+# Scoped to this one URL; 90004 still fires on every other path.
+90004	OUTOFSCOPE	.*/\.well-known/security\.txt$
+
+# CWE-264: Cross-Domain Misconfiguration (rule 10098) on cdn-cgi
+# Verified 2026-11-28: the only instance is Access-Control-Allow-Origin: *
+# on Cloudflare's /cdn-cgi/challenge-platform/scripts/jsd/main.js, a
+# public script Cloudflare injects. Our origin sets no wildcard CORS
+# (flask-cors allowlist from DTVSS_CORS_ORIGINS). Scoped to cdn-cgi only.
+10098	OUTOFSCOPE	.*/cdn-cgi/.*
+
+# CWE-1275: Cookie with SameSite=None (rule 10054) on cdn-cgi
+# Verified 2026-11-28: the cookie is Cloudflare's cf_clearance, set by its
+# challenge platform. Our app sets no cookies. Scoped to cdn-cgi only.
+10054	OUTOFSCOPE	.*/cdn-cgi/.*
 
 
 # -----------------------------------------------------------------------------
@@ -100,7 +135,8 @@
 # after_request handler with deterministic per-request nonces) and the CSP
 # value is unit-tested elsewhere. False positives on this rule would
 # otherwise drown out genuine signals in the nightly issue tracker.
-10055	IGNORE	(https://dtvss\.io/.*|https://dtvss\.io)
+# Note: rule 10038 (CSP header missing entirely) is separate and still on.
+10055	IGNORE	(CSP)
 
 
 # -----------------------------------------------------------------------------
@@ -115,7 +151,7 @@
 # Verified 2026-05-18: the only 10-digit numbers in the homepage HTML
 # are CVE IDs and dataset filing dates from the calibration dataset.
 # Last-Modified header is RFC 7232 compliant and is supposed to be there.
-10096	IGNORE	(https://dtvss\.io/.*|https://dtvss\.io|https://dtvss\.io/sitemap\.xml)
+10096	IGNORE	(Timestamp Disclosure - Unix)
 
 
 # -----------------------------------------------------------------------------
@@ -126,22 +162,41 @@
 
 # CWE-200: "Modern Web Application" (rule 10109)
 # ZAP saying "this site uses JavaScript" is not a security finding.
-10109	INFO
+10109	INFO	(Modern Web Application)
 
 # CWE-525: "Non-Storable Content" / "Storable and Cacheable Content" (rule 10049)
 # ZAP commenting on Cache-Control values. We use Cache-Control: no-store
 # on HTML responses (nonce uniqueness) and Cache-Control: no-cache on
 # robots.txt/security.txt (clients should re-validate). Both correct.
-10049	INFO
+10049	INFO	(Non-Storable / Storable and Cacheable Content)
 
 # CWE-525: "Re-examine Cache-control Directives" on security.txt (rule 10015)
 # security.txt SHOULD have `Cache-Control: no-cache` so updates to the
 # disclosure policy reach researchers promptly. This is RFC 9116 guidance.
-10015	INFO	(.*/.well-known/security\.txt|.*/robots\.txt)
+# Scoped with OUTOFSCOPE: dropped on these two files, still WARN elsewhere.
+10015	OUTOFSCOPE	.*/(\.well-known/security\.txt|robots\.txt)$
 
 # CWE-200: "Retrieved from Cache" on favicon (rule 10050)
 # Cloudflare cache hit on a public favicon is not an information leak.
-10050	INFO	(.*/favicon\.ico)
+# Scoped with OUTOFSCOPE: dropped on favicon only, still WARN elsewhere.
+10050	OUTOFSCOPE	.*/favicon\.ico$
+
+# CWE-615: Information Disclosure - Suspicious Comments (rule 10027)
+# Verified 2026-11-28: all hits are developer comments in our inline JS
+# matching words like SELECT, QUERY, BUG, USER, FROM (e.g. "MDM select",
+# "query string fragment"). No credentials, hosts or internal paths.
+# INFO keeps them in the HTML/JSON reports without opening issues.
+10027	INFO	(Information Disclosure - Suspicious Comments)
+
+# Known and accepted, deliberately left at WARN so they stay visible:
+#  - 90003 Sub Resource Integrity Attribute Missing and 10017 Cross-Domain
+#    JavaScript Source File Inclusion, both for Turnstile's api.js.
+#    Cloudflare updates that file in place, so a pinned SRI hash would
+#    break Turnstile; it is constrained by nonce + CSP host instead. Left
+#    at WARN so any OTHER third-party script without SRI is still flagged.
+#  - 90004 Cross-Origin-Embedder-Policy missing. COEP require-corp would
+#    block Turnstile and Google Fonts; we don't need crossOriginIsolated.
+#    Shares rule ID 90004 with CORP/COOP, so it can't be suppressed alone.
 
 
 # -----------------------------------------------------------------------------

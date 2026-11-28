@@ -679,6 +679,19 @@ def atomic_write_json(path: str, data: Any, indent: int = 2) -> None:
 # FLASK INTEGRATION
 # =============================================================================
 
+# Exact cdnjs files the site loads (static/calculator.html, both with SRI).
+# Allow these files only, not the whole host: cdnjs serves thousands of
+# libraries, and a host-wide allowance lets any of them run without a
+# nonce. Old AngularJS builds on cdnjs are a well-known CSP bypass for an
+# attacker who achieves HTML injection. A CSP source with a path that
+# doesn't end in "/" matches that exact path only. Update this list when
+# calculator.html changes its script tags (test_csp_non_html.py checks it).
+CDNJS_SCRIPT_SOURCES = " ".join((
+    "https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js",
+    "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js",
+))
+
+
 def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
     """
     Apply all Flask-level hardening to the app:
@@ -778,6 +791,15 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
         # paths (/cdn-cgi/...) remain unaffected as those are not in our
         # response chain.
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        # Cross-Origin-Opener-Policy: put our pages in their own browsing
+        # context group so a cross-origin window that opens us (or that we
+        # open) gets no usable handle: blocks XS-Leaks via window
+        # references and opener-based tabnabbing. Safe here: no page uses
+        # window.open or window.opener, and Turnstile runs in an iframe,
+        # which COOP does not affect. ZAP 90004 (COOP missing).
+        # COEP is deliberately NOT set: require-corp would block Turnstile
+        # and Google Fonts, and we don't need crossOriginIsolated.
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         # Only set HSTS over HTTPS
         if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
             response.headers["Strict-Transport-Security"] = (
@@ -809,8 +831,12 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
         # ~560-572 below).
         is_html = response.mimetype == "text/html"
         if not is_html:
+            # form-action does not fall back to default-src, so it must be
+            # set explicitly (ZAP 10055 "Failure to Define Directive with No
+            # Fallback" on sitemap.xml / robots.txt).
             response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                "form-action 'none'"
             )
         else:
             nonce = getattr(g, "csp_nonce", "")
@@ -849,7 +875,7 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
             response.headers["Content-Security-Policy"] = (
                 f"default-src 'self'; "
                 f"script-src 'self' 'nonce-{nonce}'{inline} "
-                f"https://cdnjs.cloudflare.com "
+                f"{CDNJS_SCRIPT_SOURCES} "
                 f"https://challenges.cloudflare.com; "
                 f"style-src 'self' 'nonce-{nonce}'{inline} "
                 f"https://fonts.googleapis.com; "

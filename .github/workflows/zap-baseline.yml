@@ -85,7 +85,9 @@ jobs:
           #   -m 5      : max time in minutes per attack rule (cap aggressive rules)
           #   -T 10     : max total time in minutes (10-min ceiling)
           #   -d        : show debug output if scan fails
-          cmd_options: '-I -j -m 5 -T 10'
+          # --hook seeds every public page so the passive scan always sees
+          # them (see .zap/hooks.py).
+          cmd_options: '-I -j -m 5 -T 10 --hook=/zap/wrk/.zap/hooks.py'
           # Allow_issue_writing: true creates a GitHub issue if findings exist.
           # Useful for tracking baseline drift over time. Disable if noisy.
           allow_issue_writing: true
