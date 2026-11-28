@@ -15,7 +15,7 @@ import textwrap
 import threading
 
 import pytest
-from flask import Flask
+from flask import Flask, jsonify
 
 from security import apply_hardening, get_real_client_ip, parse_kev_flag
 from log_redaction import redact_tier2_tokens, scrub_sentry_event
@@ -34,14 +34,15 @@ def ip_client(monkeypatch):
 
     @app.route("/ip")
     def ip():
-        return get_real_client_ip()
+        # JSON, not text/html: the value derives from request headers.
+        return jsonify(ip=get_real_client_ip())
 
     apply_hardening(app)
     return app.test_client()
 
 
 def _ip(client, xff, **headers):
-    return client.get("/ip", headers={"X-Forwarded-For": xff, **headers}).get_data(as_text=True)
+    return client.get("/ip", headers={"X-Forwarded-For": xff, **headers}).get_json()["ip"]
 
 
 def test_cloudflare_peer_uses_cf_connecting_ip(ip_client):
