@@ -82,4 +82,15 @@ jobs:
             PSF-2.0,
             CC0-1.0,
             Unlicense,
-            Zlib
+            Zlib,
+            MIT-0,
+            Python-2.0.1
+
+          # Per-package exception, not a licence: certifi is MPL-2.0 (weak,
+          # file-level copyleft). We ship its CA bundle unmodified, and MPL
+          # obligations attach only to modified MPL-covered files, so it
+          # doesn't touch BSL code. It's required by sentry-sdk and was
+          # always installed transitively; pinning it in requirements.txt
+          # (PR #81) made it visible to this check. MPL-2.0 stays off the
+          # allow-list so any NEW MPL dependency still needs a decision.
+          allow-dependencies-licenses: pkg:pypi/certifi
