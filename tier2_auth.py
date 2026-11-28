@@ -556,6 +556,14 @@ def tier2_rate_limit_key() -> str:
 # arrive in Stage 5 (per customer.rate_limit_per_hour field).
 TIER2_RATE_LIMIT = "60 per hour"
 
+# Per-client-IP ceiling on Tier 2 routes, applied in addition to the
+# per-customer/per-token limit above. The per-token limit gives every
+# guessed token a fresh bucket, so on its own it never stops one client
+# cycling through tokens. Tokens are 256-bit, so this is about request
+# volume and log noise rather than guessability. Generous enough for
+# several customers' feed readers behind one corporate NAT.
+TIER2_IP_RATE_LIMIT = "30 per minute;300 per hour"
+
 
 # ---------------------------------------------------------------------------
 # Health-check view: /tier2/ping

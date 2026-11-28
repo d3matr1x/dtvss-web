@@ -410,140 +410,170 @@ def _hourly_pipeline():
         time.sleep(60 if first else 3600)
         first = False
         try:
-            ts = datetime.now(timezone.utc).isoformat()
-            print(f"  [Hourly] {ts}")
-
-            changes = False
-
-            # M-2: SSRF-guarded RSS fetch with size cap.
-            # ICSMA_RSS_URL is on www.cisa.gov which is in the security
-            # allowlist, so safe_fetch_bytes will permit it. The 5 MB cap
-            # protects against a compromised CDN serving a giant blob.
-            raw_bytes = safe_fetch_bytes(
-                ICSMA_RSS_URL,
-                headers={"User-Agent": "DTVSS/3.0"},
-                timeout=30,
-                max_bytes=MAX_RSS_BYTES,
-            )
-
-            # M-2: XXE-safe XML parsing via defusedxml. The previous
-            # xml.etree.ElementTree.fromstring would resolve external
-            # entities on Python < 3.7.1 and is vulnerable to billion-
-            # laughs entity expansion on all versions.
-            root = safe_parse_xml(raw_bytes)
-
-            with _lock:
-                mdms = _index.get("manufacturers", {})
-                known_urls = set()
-                for m in mdms.values():
-                    for a in m.get("advisory_urls", []):
-                        known_urls.add(a.get("url", ""))
-
-            for item in root.findall(".//item"):
-                title = (item.findtext("title") or "").strip()
-                link = (item.findtext("link") or "").strip()
-
-                if not title or not link or "/icsma-" not in link.lower():
-                    continue
-                if link in known_urls:
-                    continue
-                if any(term in title.lower() for term in EXCLUDED_DEVICES):
-                    continue
-
-                vendor = _normalise_vendor(_extract_vendor(title))
-                if not vendor:
-                    continue
-
-                icsma_id = ""
-                match = re.search(r'(icsma-[\d-]+)', link.lower())
-                if match:
-                    icsma_id = match.group(1).upper()
-
-                # Fetch CVEs from advisory page
-                time.sleep(0.3)
-                try:
-                    # M-2: Explicit host check on the per-advisory link.
-                    # The link comes from the RSS feed body, which means a
-                    # tampered/compromised feed could attempt to redirect
-                    # us to an attacker-controlled host or an internal
-                    # service. The general SSRF allowlist permits several
-                    # legitimate hosts (NVD, MITRE, EPSS, openFDA, GitHub),
-                    # but a CISA ICSMA *advisory page* should ONLY ever be
-                    # served from cisa.gov. We enforce that narrower policy
-                    # here rather than relying on extra_allowed_hosts,
-                    # which would *add* to the allowlist rather than
-                    # restrict it.
-                    parsed_link = urllib.parse.urlparse(link)
-                    link_host = (parsed_link.hostname or "").lower()
-                    if link_host not in ("cisa.gov", "www.cisa.gov"):
-                        print(f"    [Hourly] Rejected non-CISA advisory link: {link_host}")
-                        cve_ids = []
-                    else:
-                        page_bytes = safe_fetch_bytes(
-                            link,
-                            headers={"User-Agent": "DTVSS/3.0"},
-                            timeout=15,
-                            max_bytes=MAX_HTML_PAGE_BYTES,
-                        )
-                        page = page_bytes.decode("utf-8", errors="replace")
-                        cve_ids = list(set(re.findall(r'CVE-\d{4}-\d+', page)))
-                except Exception:
-                    cve_ids = []
-
-                key = vendor.lower().strip()
-                with _lock:
-                    if key not in mdms:
-                        mdms[key] = {
-                            "display_name": vendor,
-                            "advisory_urls": [],
-                            "cves": [],
-                            "cve_count": 0,
-                            "status": "no_cves",
-                            "source": "cisa_icsma",
-                        }
-
-                    mdms[key]["advisory_urls"].append({
-                        "url": link, "title": title, "icsma_id": icsma_id,
-                    })
-
-                    existing_ids = {c["cve_id"] for c in mdms[key]["cves"]}
-                    new_cves = []
-                    for cve_id in cve_ids:
-                        if cve_id in existing_ids:
-                            continue
-
-                        # Enrich with NVD CVSS
-                        time.sleep(NVD_DELAY)
-                        nvd = _nvd_enrich_cve(cve_id)
-                        new_cves.append({
-                            "cve_id": cve_id,
-                            "description": nvd["description"] if nvd else "",
-                            "cvss_version": nvd["cvss_version"] if nvd else "",
-                            "cvss_vector": nvd.get("cvss_vector", "") if nvd else "",
-                            "base_score": nvd["base_score"] if nvd else 0,
-                            "severity": nvd["severity"] if nvd else "",
-                            "published": nvd["published"] if nvd else "",
-                            "source": "rss",
-                        })
-
-                    mdms[key]["cves"].extend(new_cves)
-                    mdms[key]["cve_count"] = len(mdms[key]["cves"])
-                    if mdms[key]["cves"]:
-                        mdms[key]["status"] = "has_cves"
-                    mdms[key]["last_checked"] = datetime.now(timezone.utc).isoformat()
-
-                if new_cves:
-                    changes = True
-                    print(f"    RSS: {vendor} +{len(new_cves)} CVEs ({icsma_id})")
-
-            if changes:
-                _save_index()
-                print(f"  [Hourly] Index updated and saved")
-            else:
-                print(f"  [Hourly] No new advisories")
-
+            _run_pipeline_once()
         except Exception as e:
             print(f"  [Hourly] Error: {e}")
+
+
+def _enrich_cve_record(cve_id):
+    """Fetch NVD CVSS data for one CVE and shape it as an index entry.
+
+    Network I/O: must be called WITHOUT holding _lock.
+    """
+    nvd = _nvd_enrich_cve(cve_id)
+    return {
+        "cve_id": cve_id,
+        "description": nvd["description"] if nvd else "",
+        "cvss_version": nvd["cvss_version"] if nvd else "",
+        "cvss_vector": nvd.get("cvss_vector", "") if nvd else "",
+        "base_score": nvd["base_score"] if nvd else 0,
+        "severity": nvd["severity"] if nvd else "",
+        "published": nvd["published"] if nvd else "",
+        "source": "rss",
+    }
+
+
+def _run_pipeline_once():
+    """One ICSMA ingestion pass.
+
+    Locking rule: _lock guards the in-memory index and every request-path
+    reader (search, manufacturer dropdown, CPE terms) waits on it. So it is
+    only ever held for in-memory reads and merges, never across network I/O
+    or sleeps. Previously the per-CVE NVD enrichment (up to 15 s timeout
+    each, plus NVD_DELAY between calls) ran inside the lock, so a new
+    advisory with a few CVEs and a slow NVD blocked every search on the
+    leader worker past gunicorn's 30 s timeout and the worker was killed,
+    aborting the pipeline mid-run.
+    """
+    ts = datetime.now(timezone.utc).isoformat()
+    print(f"  [Hourly] {ts}")
+
+    changes = False
+
+    # M-2: SSRF-guarded RSS fetch with size cap.
+    # ICSMA_RSS_URL is on www.cisa.gov which is in the security
+    # allowlist, so safe_fetch_bytes will permit it. The 5 MB cap
+    # protects against a compromised CDN serving a giant blob.
+    raw_bytes = safe_fetch_bytes(
+        ICSMA_RSS_URL,
+        headers={"User-Agent": "DTVSS/3.0"},
+        timeout=30,
+        max_bytes=MAX_RSS_BYTES,
+    )
+
+    # M-2: XXE-safe XML parsing via defusedxml. The previous
+    # xml.etree.ElementTree.fromstring would resolve external
+    # entities on Python < 3.7.1 and is vulnerable to billion-
+    # laughs entity expansion on all versions.
+    root = safe_parse_xml(raw_bytes)
+
+    with _lock:
+        mdms = _index.get("manufacturers", {})
+        known_urls = set()
+        for m in mdms.values():
+            for a in m.get("advisory_urls", []):
+                known_urls.add(a.get("url", ""))
+
+    for item in root.findall(".//item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+
+        if not title or not link or "/icsma-" not in link.lower():
+            continue
+        if link in known_urls:
+            continue
+        if any(term in title.lower() for term in EXCLUDED_DEVICES):
+            continue
+
+        vendor = _normalise_vendor(_extract_vendor(title))
+        if not vendor:
+            continue
+
+        icsma_id = ""
+        match = re.search(r'(icsma-[\d-]+)', link.lower())
+        if match:
+            icsma_id = match.group(1).upper()
+
+        # Fetch CVEs from advisory page (no lock held)
+        time.sleep(0.3)
+        try:
+            # M-2: Explicit host check on the per-advisory link.
+            # The link comes from the RSS feed body, which means a
+            # tampered/compromised feed could attempt to redirect
+            # us to an attacker-controlled host or an internal
+            # service. The general SSRF allowlist permits several
+            # legitimate hosts (NVD, MITRE, EPSS, openFDA, GitHub),
+            # but a CISA ICSMA *advisory page* should ONLY ever be
+            # served from cisa.gov. We enforce that narrower policy
+            # here rather than relying on extra_allowed_hosts,
+            # which would *add* to the allowlist rather than
+            # restrict it.
+            parsed_link = urllib.parse.urlparse(link)
+            link_host = (parsed_link.hostname or "").lower()
+            if link_host not in ("cisa.gov", "www.cisa.gov"):
+                print(f"    [Hourly] Rejected non-CISA advisory link: {link_host}")
+                cve_ids = []
+            else:
+                page_bytes = safe_fetch_bytes(
+                    link,
+                    headers={"User-Agent": "DTVSS/3.0"},
+                    timeout=15,
+                    max_bytes=MAX_HTML_PAGE_BYTES,
+                )
+                page = page_bytes.decode("utf-8", errors="replace")
+                cve_ids = list(set(re.findall(r'CVE-\d{4}-\d+', page)))
+        except Exception:
+            cve_ids = []
+
+        key = vendor.lower().strip()
+
+        # Brief lock: which of these CVEs do we already hold?
+        with _lock:
+            existing_ids = {c["cve_id"] for c in mdms.get(key, {}).get("cves", [])}
+
+        # Enrich with NVD CVSS. No lock held: each call can take up to
+        # 15 s and we pace them with NVD_DELAY.
+        enriched = []
+        for cve_id in cve_ids:
+            if cve_id in existing_ids:
+                continue
+            time.sleep(NVD_DELAY)
+            enriched.append(_enrich_cve_record(cve_id))
+
+        # Brief lock: merge. Re-check ids against the live record so a
+        # concurrent change can't introduce duplicates.
+        with _lock:
+            if key not in mdms:
+                mdms[key] = {
+                    "display_name": vendor,
+                    "advisory_urls": [],
+                    "cves": [],
+                    "cve_count": 0,
+                    "status": "no_cves",
+                    "source": "cisa_icsma",
+                }
+
+            mdms[key]["advisory_urls"].append({
+                "url": link, "title": title, "icsma_id": icsma_id,
+            })
+
+            current_ids = {c["cve_id"] for c in mdms[key]["cves"]}
+            new_cves = [c for c in enriched if c["cve_id"] not in current_ids]
+            mdms[key]["cves"].extend(new_cves)
+            mdms[key]["cve_count"] = len(mdms[key]["cves"])
+            if mdms[key]["cves"]:
+                mdms[key]["status"] = "has_cves"
+            mdms[key]["last_checked"] = datetime.now(timezone.utc).isoformat()
+
+        if new_cves:
+            changes = True
+            print(f"    RSS: {vendor} +{len(new_cves)} CVEs ({icsma_id})")
+
+    if changes:
+        _save_index()
+        print(f"  [Hourly] Index updated and saved")
+    else:
+        print(f"  [Hourly] No new advisories")
 
 
 # --- Init ---

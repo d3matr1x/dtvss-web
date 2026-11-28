@@ -707,15 +707,21 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
     
     # ProxyFix: trust N hops of X-Forwarded-* headers.
     #
-    # Default is 1 hop (client -> Railway edge -> gunicorn), which matches
-    # Railway's documented edge topology at time of writing. If Railway
-    # changes to a multi-hop architecture (e.g. CDN in front of edge, or
-    # separate LB + proxy), set DTVSS_PROXY_HOPS=N on the deploy.
+    # N counts the proxies between the internet and gunicorn whose
+    # X-Forwarded-For entries we trust: on Railway that is 1 (Railway's
+    # edge appends the address that connected to it). Do NOT count
+    # Cloudflare here. Cloudflare is handled in get_real_client_ip(), which
+    # uses CF-Connecting-IP only when the address Railway saw is a
+    # Cloudflare edge IP, so a client that bypasses Cloudflare can't forge
+    # its address with that header.
     #
-    # UNDERCOUNTING HOPS: trusts attacker-forged XFF values (security issue).
-    # OVERCOUNTING HOPS: collapses rate-limit buckets (availability issue).
-    # Getting this right requires empirical verification against the actual
-    # edge - see the F-03 verification procedure in the audit report.
+    # With ProxyFix, remote_addr becomes the Nth X-Forwarded-For entry
+    # from the right:
+    # OVERCOUNTING HOPS (N too high): reads an entry the client wrote,
+    #   so clients can forge their IP (security issue).
+    # UNDERCOUNTING HOPS (N too low): reads a proxy's address, so many
+    #   clients share one rate-limit bucket (availability issue).
+    # (An earlier version of this comment had these two the wrong way round.)
     _hops = int(os.environ.get("DTVSS_PROXY_HOPS", "1"))
     app.wsgi_app = ProxyFix(
         app.wsgi_app,
@@ -914,19 +920,55 @@ def apply_hardening(app, cors_origins: Optional[list[str]] = None) -> None:
         }), 500
 
 
+# Cloudflare's published edge ranges. Source: https://www.cloudflare.com/ips-v4
+# and https://www.cloudflare.com/ips-v6, fetched 2026-11-28. These change
+# rarely; refresh them if Cloudflare announces new ranges.
+_CLOUDFLARE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+))
+
+
+def _is_cloudflare_ip(addr) -> bool:
+    return any(addr in net for net in _CLOUDFLARE_NETWORKS)
+
+
 def get_real_client_ip():
     """
     Return the real client IP for rate limiting.
     Only safe to call after ProxyFix middleware is installed.
+
+    After ProxyFix, remote_addr is the address that connected to Railway's
+    edge. For traffic through Cloudflare that is a Cloudflare edge IP, which
+    many visitors share, so rate limits were being applied per Cloudflare
+    server rather than per visitor. When (and only when) the peer is a
+    Cloudflare address we use CF-Connecting-IP, which Cloudflare sets to the
+    visitor's IP and overwrites if a client sends its own. A client that
+    connects to Railway directly can send CF-Connecting-IP too, but then its
+    peer address isn't Cloudflare's and the header is ignored.
     """
     from flask import request
-    
-    # ProxyFix updates request.remote_addr to the client IP
+
+    # ProxyFix updates request.remote_addr to the address Railway's edge saw
     ip = request.remote_addr or ""
-    
+
     # Validate it's a real IP
     try:
-        ipaddress.ip_address(ip)
+        peer = ipaddress.ip_address(ip)
+        if _is_cloudflare_ip(peer):
+            cf_ip = (request.headers.get("CF-Connecting-IP") or "").strip()
+            try:
+                return str(ipaddress.ip_address(cf_ip))
+            except ValueError:
+                log.warning(
+                    "Cloudflare peer without a valid CF-Connecting-IP; "
+                    "rate limiting by peer address"
+                )
+                return ip
         return ip
     except ValueError:
         # Fallback to a hash-based key so requests without valid IP
@@ -1332,3 +1374,19 @@ def require_turnstile_or_api_key(fn):
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+def parse_kev_flag(value) -> bool:
+    """Strict boolean for the /api/score KEV flag.
+
+    bool() made any non-empty string true, so {"kev": "false"} triggered
+    the KEV override. Accept JSON booleans, 0/1 and null (absent) only.
+    Raises ValueError for anything else.
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError("kev must be a boolean")
