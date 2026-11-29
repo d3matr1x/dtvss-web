@@ -52,7 +52,7 @@ pycparser==3.12
     # via cffi
 redis==8.2.0
     # via -r requirements.in
-sentry-sdk[flask]==2.77.0
+sentry-sdk[flask]==3.0.1
     # via -r requirements.in
 typing-extensions==4.16.0
     # via
