@@ -1,0 +1,145 @@
+# DAST scan: Nikto + Nuclei against production, run on demand.
+#
+# Feeds the "Self-audit history" section of /security-policy. Run it for
+# each scheduled review (every six months) or after a significant change,
+# then record the date, versions and results on the page.
+#
+# Scans go through Cloudflare like any outside client, so results show
+# what an attacker can reach: the WAF and Bot Fight Mode will block or
+# challenge many probes. The origin itself is closed to direct access
+# (origin_guard.py), so there is no other path to test from outside.
+#
+# User agent: the WAF blocks the default "Nikto" and "Nuclei" agents, so
+# both tools send a normal browser string. Otherwise every probe is a 403
+# and the scan proves nothing.
+#
+# Pinned versions (update deliberately):
+#   Nikto  2.6.1   commit d201dac320fc5187eac75e723dd07a716196ec5a
+#   Nuclei v3.11.1 release binary, verified against the release checksums
+name: DAST Scan (Nikto + Nuclei)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'Target URL'
+        required: false
+        default: 'https://dtvss.io'
+
+permissions:
+  contents: read
+
+env:
+  NIKTO_SHA: d201dac320fc5187eac75e723dd07a716196ec5a
+  NUCLEI_VERSION: '3.11.1'
+  SCAN_UA: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+jobs:
+  dast:
+    name: Nikto + Nuclei
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Validate target
+        id: target
+        env:
+          TARGET: ${{ github.event.inputs.target_url || 'https://dtvss.io' }}
+        run: |
+          # Only our own hostnames. Stops the workflow being pointed at
+          # someone else's site.
+          if [[ ! "$TARGET" =~ ^https://(www\.)?dtvss\.io/?$ ]]; then
+            echo "::error::target must be https://dtvss.io or https://www.dtvss.io"
+            exit 1
+          fi
+          echo "url=${TARGET%/}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Nikto (pinned)
+        uses: actions/checkout@v7
+        with:
+          repository: sullo/nikto
+          ref: ${{ env.NIKTO_SHA }}
+          path: nikto
+          persist-credentials: false
+
+      - name: Install Nikto dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libnet-ssleay-perl libjson-perl libxml-writer-perl
+
+      - name: Install Nuclei (checksum-verified)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/nuclei" && cd "$RUNNER_TEMP/nuclei"
+          gh release download "v${NUCLEI_VERSION}" -R projectdiscovery/nuclei \
+            -p "nuclei_${NUCLEI_VERSION}_linux_amd64.zip" \
+            -p "nuclei_${NUCLEI_VERSION}_checksums.txt"
+          grep "nuclei_${NUCLEI_VERSION}_linux_amd64.zip" "nuclei_${NUCLEI_VERSION}_checksums.txt" | sha256sum -c -
+          unzip -q "nuclei_${NUCLEI_VERSION}_linux_amd64.zip" nuclei
+          echo "$RUNNER_TEMP/nuclei" >> "$GITHUB_PATH"
+
+      - name: Run Nikto
+        continue-on-error: true
+        run: |
+          mkdir -p reports
+          perl nikto/program/nikto.pl \
+            -h "${{ steps.target.outputs.url }}" \
+            -useragent "$SCAN_UA" \
+            -maxtime 25m -nointeractive -ask no \
+            -Format json -output reports/nikto.json \
+            | tee reports/nikto.txt
+
+      - name: Run Nuclei
+        continue-on-error: true
+        run: |
+          nuclei -update-templates -silent
+          nuclei -version 2>&1 | tee reports/nuclei-version.txt
+          nuclei -u "${{ steps.target.outputs.url }}" \
+            -H "User-Agent: $SCAN_UA" \
+            -severity info,low,medium,high,critical \
+            -rate-limit 20 -concurrency 10 -timeout 10 \
+            -jsonl -o reports/nuclei.jsonl \
+            -stats -si 60 2>&1 | tee reports/nuclei.txt
+
+      - name: Summarise
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, collections, pathlib, re
+          print("## DAST scan results\n")
+          p = pathlib.Path("reports/nuclei.jsonl")
+          sev = collections.Counter()
+          rows = []
+          if p.exists():
+              for line in p.read_text().splitlines():
+                  try:
+                      f = json.loads(line)
+                  except ValueError:
+                      continue
+                  s = f.get("info", {}).get("severity", "unknown")
+                  sev[s] += 1
+                  rows.append((s, f.get("template-id", ""), f.get("matched-at", "")))
+          print("### Nuclei")
+          print(" | ".join(f"{k}: {sev.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info")))
+          order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+          for s, t, m in sorted(rows, key=lambda r: order.get(r[0], 9))[:40]:
+              print(f"- **{s}** `{t}` {m}")
+          print("\n### Nikto")
+          n = pathlib.Path("reports/nikto.json")
+          try:
+              data = json.loads(n.read_text())
+              hosts = data if isinstance(data, list) else [data]
+              items = [v for h in hosts for v in h.get("vulnerabilities", [])]
+              print(f"{len(items)} items")
+              for v in items[:40]:
+                  print(f"- `{v.get('id', '')}` {v.get('url', '')}: {v.get('msg', '')}")
+          except Exception as exc:
+              print(f"No parseable Nikto JSON ({exc}); see nikto.txt")
+          print("\nFull reports are in the workflow artifact.")
+          PY
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dast-reports-${{ github.run_id }}
+          path: reports/
+          retention-days: 90
