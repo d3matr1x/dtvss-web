@@ -28,6 +28,12 @@ updates:
     ignore:
       - dependency-name: "flask"
         update-types: ["version-update:semver-major"]
+      # sentry-sdk 3.x removed push_scope(), profiles_sample_rate and
+      # before_send_transaction, and widened default data collection. 3.0.1
+      # crashes app boot with our init options (tested 2026-12-03, PR #92).
+      # Migrate deliberately: see test_sentry_boot.py for the checks.
+      - dependency-name: "sentry-sdk"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
