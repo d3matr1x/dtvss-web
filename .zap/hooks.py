@@ -96,7 +96,6 @@ def zap_get_alerts(zap, baseurl, ignore_scan_rules, out_of_scope_dict):
     """Purge third-party sites and /cdn-cgi/ requests from the Sites tree
     before alerts are read and reports written. Returns None so the
     baseline script's arguments pass through unchanged."""
-    before = len(zap.core.alerts())
     sites = list(zap.core.sites)
 
     purged_sites = [s for s in sites if _is_third_party(s.rstrip("/") + "/") and _purge(zap, s)]
@@ -113,8 +112,6 @@ def zap_get_alerts(zap, baseurl, ignore_scan_rules, out_of_scope_dict):
             if _CDN_CGI in url and _purge(zap, url, method, m.get("requestBody") or None):
                 purged_reqs += 1
 
-    after = len(zap.core.alerts())
     print(f"hooks.py: purged {len(purged_sites)} third-party site(s) "
-          f"{purged_sites}, {purged_reqs} /cdn-cgi/ request(s); "
-          f"alerts {before} -> {after}")
+          f"{purged_sites}, {purged_reqs} /cdn-cgi/ request(s)")
     return None
