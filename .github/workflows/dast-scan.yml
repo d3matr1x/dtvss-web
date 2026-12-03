@@ -1,64 +1,99 @@
-# DAST scan: Nikto + Nuclei against production, run on demand.
+# DAST scan: Nikto + Nuclei against the app, built from this commit and run
+# inside the runner. Weekly, and on demand for each six-monthly review
+# recorded on /security-policy.
 #
-# Feeds the "Self-audit history" section of /security-policy. Run it for
-# each scheduled review (every six months) or after a significant change,
-# then record the date, versions and results on the page.
+# Why localhost and not https://dtvss.io (run 47217764467, 2026-12-03):
+#   - Through Cloudflare, Bot Fight Mode drops scanner connections by TLS
+#     fingerprint: Nikto stopped after 9 seconds (~2%), 21 connection errors.
+#     Bot Fight Mode cannot be skipped with a WAF rule on the Free plan.
+#   - Direct to Railway is closed by origin_guard.py, and the app's own
+#     rate limit (200/hour per IP) would 429 a full scan (~7,000 requests).
+#   Scanning a local instance tests the same code and HTTP surface with no
+#   production load, no bypass tokens and no secrets. Cloudflare's edge is
+#   covered by the nightly ZAP baseline (zap-baseline.yml).
 #
-# Scans go through Cloudflare like any outside client, so results show
-# what an attacker can reach: the WAF and Bot Fight Mode will block or
-# challenge many probes. The origin itself is closed to direct access
-# (origin_guard.py), so there is no other path to test from outside.
+# The local instance runs as a non-managed deploy: Flask-Limiter is removed
+# (designed _NoopLimiter fallback), Turnstile and the origin guard are off.
 #
-# User agent: the WAF blocks the default "Nikto" and "Nuclei" agents, so
-# both tools send a normal browser string. Otherwise every probe is a 403
-# and the scan proves nothing.
+# A scan that cannot run properly fails the job, so a blocked or empty scan
+# is never mistaken for a clean one (run 47217764467 had 0 Nuclei requests
+# because templates failed to download, and still reported "no results").
 #
 # Pinned versions (update deliberately):
-#   Nikto  2.6.1   commit d201dac320fc5187eac75e723dd07a716196ec5a
-#   Nuclei v3.11.1 release binary, verified against the release checksums
+#   Nikto            2.6.1    commit d201dac320fc5187eac75e723dd07a716196ec5a
+#   Nuclei           v3.11.1  release binary, checksum-verified
+#   nuclei-templates v10.5.3  commit 06e2a782a9a17331248f1d5b970e155b825213df
 name: DAST Scan (Nikto + Nuclei)
 
 on:
+  schedule:
+    # Mondays 17:23 UTC (Tuesday morning in Sydney).
+    - cron: '23 17 * * 1'
   workflow_dispatch:
-    inputs:
-      target_url:
-        description: 'Target URL'
-        required: false
-        default: 'https://dtvss.io'
 
 permissions:
   contents: read
 
+concurrency:
+  group: dast-scan
+  cancel-in-progress: false
+
 env:
   NIKTO_SHA: d201dac320fc5187eac75e723dd07a716196ec5a
   NUCLEI_VERSION: '3.11.1'
-  SCAN_UA: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  TEMPLATES_SHA: 06e2a782a9a17331248f1d5b970e155b825213df
+  TARGET: http://127.0.0.1:8080
 
 jobs:
   dast:
     name: Nikto + Nuclei
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - name: Validate target
-        id: target
-        env:
-          TARGET: ${{ github.event.inputs.target_url || 'https://dtvss.io' }}
+      - name: Check out app
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install app (without Flask-Limiter)
         run: |
-          # Only our own hostnames. Stops the workflow being pointed at
-          # someone else's site.
-          if [[ ! "$TARGET" =~ ^https://(www\.)?dtvss\.io/?$ ]]; then
-            echo "::error::target must be https://dtvss.io or https://www.dtvss.io"
-            exit 1
-          fi
-          echo "url=${TARGET%/}" >> "$GITHUB_OUTPUT"
+          python -m pip install -q -r requirements.txt
+          python -m pip uninstall -y -q flask-limiter
+
+      - name: Start app on localhost
+        run: |
+          mkdir -p "$RUNNER_TEMP/data" reports
+          DTVSS_DATA_DIR="$RUNNER_TEMP/data" nohup gunicorn app:app \
+            --bind 127.0.0.1:8080 --workers 4 --timeout 30 \
+            --limit-request-line 2048 --limit-request-fields 50 \
+            --access-logfile reports/app-access.log --error-logfile reports/app-error.log &
+          for i in $(seq 1 60); do
+            curl -sf "$TARGET/health" >/dev/null && break
+            sleep 2
+          done
+          curl -sf "$TARGET/health" >/dev/null || { echo "::error::app did not start"; cat reports/app-error.log; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$TARGET/")
+          [ "$code" = 200 ] || { echo "::error::/ returned $code"; exit 1; }
 
       - name: Check out Nikto (pinned)
         uses: actions/checkout@v7
         with:
           repository: sullo/nikto
           ref: ${{ env.NIKTO_SHA }}
-          path: nikto
+          path: .tools/nikto
+          persist-credentials: false
+
+      - name: Check out nuclei-templates (pinned)
+        uses: actions/checkout@v7
+        with:
+          repository: projectdiscovery/nuclei-templates
+          ref: ${{ env.TEMPLATES_SHA }}
+          path: .tools/nuclei-templates
           persist-credentials: false
 
       - name: Install Nikto dependencies
@@ -77,37 +112,40 @@ jobs:
           echo "$RUNNER_TEMP/nuclei" >> "$GITHUB_PATH"
 
       - name: Run Nikto
-        continue-on-error: true
         run: |
-          mkdir -p reports
-          perl nikto/program/nikto.pl \
-            -h "${{ steps.target.outputs.url }}" \
-            -useragent "$SCAN_UA" \
-            -maxtime 25m -nointeractive -ask no \
-            -Format json -output reports/nikto.json \
-            | tee reports/nikto.txt
+          set +e
+          perl .tools/nikto/program/nikto.pl -h "$TARGET" \
+            -maxtime 40m -nointeractive -ask no \
+            -Format json -output reports/nikto.json | tee reports/nikto.txt
+          if grep -q "Scan terminated" reports/nikto.txt; then
+            echo "::error::Nikto aborted early; results are incomplete"
+            exit 1
+          fi
+          exit 0
 
       - name: Run Nuclei
-        continue-on-error: true
         run: |
-          nuclei -update-templates -silent
-          nuclei -version 2>&1 | tee reports/nuclei-version.txt
-          nuclei -u "${{ steps.target.outputs.url }}" \
-            -H "User-Agent: $SCAN_UA" \
-            -severity info,low,medium,high,critical \
-            -rate-limit 20 -concurrency 10 -timeout 10 \
+          set -o pipefail
+          n=$(find .tools/nuclei-templates/http -name '*.yaml' | wc -l)
+          echo "templates available: $n"
+          [ "$n" -gt 1000 ] || { echo "::error::nuclei templates missing ($n)"; exit 1; }
+          nuclei -u "$TARGET" -t .tools/nuclei-templates/http \
+            -duc -ni -severity info,low,medium,high,critical \
+            -rate-limit 100 -concurrency 25 -timeout 10 \
             -jsonl -o reports/nuclei.jsonl \
-            -stats -si 60 2>&1 | tee reports/nuclei.txt
+            -stats -sj -si 30 2>&1 | tee reports/nuclei.txt
+          reqs=$(grep -oE '"requests":"[0-9]+"' reports/nuclei.txt | tail -1 | grep -oE '[0-9]+')
+          echo "nuclei requests: ${reqs:-0}"
+          [ "${reqs:-0}" -gt 1000 ] || { echo "::error::nuclei sent too few requests (${reqs:-0})"; exit 1; }
 
       - name: Summarise
         if: always()
         run: |
           python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import json, collections, pathlib, re
-          print("## DAST scan results\n")
+          import json, collections, pathlib
+          print("## DAST scan results (local instance of this commit)\n")
+          sev, rows = collections.Counter(), []
           p = pathlib.Path("reports/nuclei.jsonl")
-          sev = collections.Counter()
-          rows = []
           if p.exists():
               for line in p.read_text().splitlines():
                   try:
@@ -120,20 +158,19 @@ jobs:
           print("### Nuclei")
           print(" | ".join(f"{k}: {sev.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info")))
           order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-          for s, t, m in sorted(rows, key=lambda r: order.get(r[0], 9))[:40]:
+          for s, t, m in sorted(rows, key=lambda r: order.get(r[0], 9))[:50]:
               print(f"- **{s}** `{t}` {m}")
           print("\n### Nikto")
-          n = pathlib.Path("reports/nikto.json")
           try:
-              data = json.loads(n.read_text())
+              data = json.loads(pathlib.Path("reports/nikto.json").read_text())
               hosts = data if isinstance(data, list) else [data]
               items = [v for h in hosts for v in h.get("vulnerabilities", [])]
               print(f"{len(items)} items")
-              for v in items[:40]:
+              for v in items[:50]:
                   print(f"- `{v.get('id', '')}` {v.get('url', '')}: {v.get('msg', '')}")
           except Exception as exc:
               print(f"No parseable Nikto JSON ({exc}); see nikto.txt")
-          print("\nFull reports are in the workflow artifact.")
+          print("\nFull reports, including the app's access log, are in the workflow artifact.")
           PY
 
       - name: Upload reports
