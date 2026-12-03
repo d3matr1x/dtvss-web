@@ -424,10 +424,16 @@ def tiers():
     # (not serving the page, not redirecting) keeps it fully off the site
     # and out of the user's hands. tiers.html is retained in STATIC_DIR.
     #
-    # TO RE-ENABLE: delete the abort() line below, restore the teaser
-    # block in index.html (search "TIERS TEASER DISABLED"), flip
-    # TIERS_ENABLED to true in index.html, and re-add the /tiers <loc> to
-    # sitemap.xml.
+    # TO RE-ENABLE: delete the abort() line below and flip TIERS_ENABLED
+    # to true in index.html. The parked markup was removed from the served
+    # static files (it leaked unannounced product detail in HTML comments,
+    # ZAP 10027). Restore it from commit e81e841:
+    #   - index.html: #tierFloat teaser block (end of <body>)
+    #   - all page headers: <a href="/tiers"> nav link; footers: "Tiers" link
+    #   - 404.html: /tiers suggest-item
+    #   - calculator.html: footer "Tiers" link; tier pills back to
+    #     <a href="/tiers..."> "find out more" links with original colours
+    #   - sitemap.xml: the /tiers <url> entry
     abort(404)
     return _serve_html_with_nonce(STATIC_DIR, "tiers.html")
 
