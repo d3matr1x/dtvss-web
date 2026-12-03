@@ -7,17 +7,23 @@ ZAP's proxy as soon as ZAP starts, so the passive scanner always sees
 them. Keep in sync with static/sitemap.xml and the public GET API routes.
 
 It also drops alerts we cannot act on before the reports are written:
-every alert on a Cloudflare-owned host (challenges.cloudflare.com,
-*.cloudflarecaptcha.com, static.cloudflareinsights.com, cdnjs) and every
-alert on our own /cdn-cgi/ paths, which Cloudflare injects and controls.
+everything on Cloudflare-owned hosts (challenges.cloudflare.com,
+*.cloudflarecaptcha.com, static.cloudflareinsights.com, cdnjs) and on our
+own /cdn-cgi/ paths, which Cloudflare injects and controls.
 
-Why here and not in rules.tsv: the GitHub action that writes issue #91
-honours IGNORE but not OUTOFSCOPE (the 2026-11-28 12:31 scan listed /cdn-cgi/
-alerts ten hours after OUTOFSCOPE rules for them went in), and excluding the
-hosts from ZAP's proxy did not stop the browser-based spider recording them
-(run 47059901578). zap-baseline.py calls the zap_get_alerts hook after the
-passive scan and before writing any report, so deleting the alerts there
-removes them from the JSON/HTML/MD reports and the issue.
+How, and why this way (traced through ZAP's source, 2026-12-04):
+  - Reports are built from ExtensionAlert's in-memory alert tree.
+  - The API's alert/deleteAlert only removes the DB row when ZAP runs
+    headless (deleteAlertFromDisplay returns early without a view), so
+    the alert stays in the report. Run 47060659117 showed this.
+  - core/deleteSiteNode -> ExtensionHistory.purge ->
+    deleteHistoryReferenceAlerts removes alerts from that tree
+    unconditionally, plus the nodes and history.
+  - rules.tsv OUTOFSCOPE does not help: the action that writes issue #91
+    ignores it.
+zap-baseline.py calls the zap_get_alerts hook after the passive scan and
+before writing any report, so purging there cleans the JSON/HTML/MD
+reports and the issue.
 
 Loaded with: zap-baseline.py ... --hook=/zap/wrk/.zap/hooks.py
 """
@@ -50,12 +56,6 @@ THIRD_PARTY = [
 
 
 def zap_started(zap, target):
-    for regex in THIRD_PARTY:
-        try:
-            zap.core.exclude_from_proxy(regex=regex)
-        except Exception as exc:  # best effort; zap_get_alerts cleans up
-            print(f"hooks.py: could not exclude {regex}: {exc}")
-
     base = target.rstrip("/")
     for path in SEED_PATHS:
         try:
@@ -64,33 +64,57 @@ def zap_started(zap, target):
             print(f"hooks.py: could not seed {path}: {exc}")
 
 
-_DROP = [re.compile(rx) for rx in THIRD_PARTY] + [re.compile(r"^https?://[^/]+/cdn-cgi/")]
+_THIRD_PARTY_RX = [re.compile(rx) for rx in THIRD_PARTY]
+_CDN_CGI = "/cdn-cgi/"
 
 
-def _droppable(url):
-    return any(rx.match(url or "") for rx in _DROP)
+def _is_third_party(url):
+    return any(rx.match(url) for rx in _THIRD_PARTY_RX)
+
+
+def _messages(zap, baseurl, page=500):
+    start = 0
+    while True:
+        batch = zap.core.messages(baseurl=baseurl, start=start, count=page)
+        if not batch:
+            return
+        yield from batch
+        if len(batch) < page:
+            return
+        start += page
+
+
+def _purge(zap, url, method=None, postdata=None):
+    try:
+        zap.core.delete_site_node(url=url, method=method, postdata=postdata)
+        return True
+    except Exception:
+        return False  # already purged with a parent, or not in the tree
 
 
 def zap_get_alerts(zap, baseurl, ignore_scan_rules, out_of_scope_dict):
-    """Delete alerts on hosts and paths we do not control, before the
-    baseline script reads alerts and writes reports. Returns None so the
-    script's arguments pass through unchanged."""
-    dropped = 0
-    start, page = 0, 5000
-    ids = []
-    while True:
-        batch = zap.core.alerts(start=start, count=page)
-        if not batch:
-            break
-        ids += [a["id"] for a in batch if _droppable(a.get("url"))]
-        if len(batch) < page:
-            break
-        start += page
-    for alert_id in ids:
-        try:
-            zap.alert.delete_alert(alert_id)
-            dropped += 1
-        except Exception as exc:
-            print(f"hooks.py: could not delete alert {alert_id}: {exc}")
-    print(f"hooks.py: dropped {dropped} alert(s) on third-party hosts and /cdn-cgi/")
+    """Purge third-party sites and /cdn-cgi/ requests from the Sites tree
+    before alerts are read and reports written. Returns None so the
+    baseline script's arguments pass through unchanged."""
+    before = len(zap.core.alerts())
+    sites = list(zap.core.sites)
+
+    purged_sites = [s for s in sites if _is_third_party(s.rstrip("/") + "/") and _purge(zap, s)]
+
+    purged_reqs = 0
+    for site in sites:
+        if site in purged_sites:
+            continue
+        for m in _messages(zap, site.rstrip("/") + _CDN_CGI):
+            first = (m.get("requestHeader") or "").split("\r\n", 1)[0].split(" ")
+            if len(first) < 2:
+                continue
+            method, url = first[0], first[1]
+            if _CDN_CGI in url and _purge(zap, url, method, m.get("requestBody") or None):
+                purged_reqs += 1
+
+    after = len(zap.core.alerts())
+    print(f"hooks.py: purged {len(purged_sites)} third-party site(s) "
+          f"{purged_sites}, {purged_reqs} /cdn-cgi/ request(s); "
+          f"alerts {before} -> {after}")
     return None
