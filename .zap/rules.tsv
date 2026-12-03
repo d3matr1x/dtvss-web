@@ -137,6 +137,9 @@
 # otherwise drown out genuine signals in the nightly issue tracker.
 # Note: rule 10038 (CSP header missing entirely) is separate and still on.
 10055	IGNORE	(CSP)
+# 2026-12-03: 10038 scoped out on /cdn-cgi/ only. Cloudflare's challenge
+# pages there set their own headers; 10038 stays on for every app route.
+10038	OUTOFSCOPE	.*/cdn-cgi/.*
 
 
 # -----------------------------------------------------------------------------
