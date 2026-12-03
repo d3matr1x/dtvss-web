@@ -85,12 +85,18 @@ def init_origin_guard(app, environ=None):
             return None
         if _valid(request.headers.get(HEADER), tokens):
             return None
+        # request.path is URL-decoded, so %0a arrives as a real newline.
+        # _log_safe_value strips control characters and escapes the rest;
+        # the explicit CR/LF replace is what CodeQL recognises (alert #85).
+        from security import _log_safe_value
+        safe_path = _log_safe_value(request.path[:200]).replace("\r", "").replace("\n", "")
+        safe_method = _log_safe_value(request.method[:16]).replace("\r", "").replace("\n", "")
         log.warning(
             "origin guard: request without valid %s (%s): %s %s",
             HEADER,
             "present" if request.headers.get(HEADER) else "missing",
-            request.method,
-            request.path[:200],
+            safe_method,
+            safe_path,
         )
         if mode == "enforce":
             return Response("Not Found", status=404, mimetype="text/plain")

@@ -112,3 +112,12 @@ def test_registered_before_other_hooks_in_app_py():
     assert guard < src.index("Limiter(")
     assert guard < src.index("@app.before_request") if "@app.before_request" in src else True
     assert guard < src.index("@app.after_request")
+
+
+def test_log_injection_neutralised(caplog):
+    app, _ = make_app(DTVSS_ORIGIN_TOKENS=TOKEN, DTVSS_ORIGIN_GUARD="report")
+    with caplog.at_level(logging.WARNING, logger="dtvss.origin_guard"):
+        get(app, "/x%0d%0a2026-12-03 [INFO] forged entry%1b[31m")
+    msgs = [r.getMessage() for r in caplog.records if r.name == "dtvss.origin_guard"]
+    assert len(msgs) == 1
+    assert "\n" not in msgs[0] and "\r" not in msgs[0] and "\x1b" not in msgs[0]
