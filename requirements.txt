@@ -14,7 +14,7 @@ cffi==2.1.1
     # via cryptography
 click==8.5.1
     # via flask
-cryptography==50.0.2
+cryptography==51.0.0
     # via -r requirements.in
 defusedxml==0.7.1
     # via -r requirements.in
