@@ -48,7 +48,7 @@ defusedxml==0.7.1          # CRIT-01: XXE-safe XML parsing (HARD REQUIREMENT)
 #     (GHSA-g6cj-pr64-35w5): PKCS7 decrypt oracle via distinguishable
 #     error/timing. DTVSS doesn't use PKCS7 (Fernet only), so not
 #     exploitable here, but CI policy blocks known-vulnerable versions.
-cryptography>=50.0.0,<51
+cryptography>=51.0.0,<52
 
 # Dependency pin rationale (per Fix #7 in PATCHES_v2.md):
 #
