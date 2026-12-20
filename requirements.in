@@ -78,4 +78,4 @@ redis>=8.0.0
 # 2.8.0 (2026-11-28): CVE-2026-97687/97688/97689. 97689 (unbounded
 # chunk-size buffering in streaming reads) applies to safe_fetch_bytes,
 # which calls resp.stream() on upstream responses.
-urllib3==2.8.0          # CVE-2026-21441/44432: decompression-bomb fix
+urllib3==2.8.1          # CVE-2026-21441/44432: decompression-bomb fix
