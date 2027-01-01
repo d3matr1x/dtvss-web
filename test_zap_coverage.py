@@ -69,7 +69,7 @@ def _run(monkeypatch, tmp_path, messages, sites=(BASE,)):
     monkeypatch.setattr(hooks, "COVERAGE_FILE", str(out))
     zap = type("Zap", (), {"core": FakeCore(messages, list(sites))})()
     assert hooks.zap_get_alerts(zap, BASE, [], {}) is None
-    return json.loads(out.read_text()), check.main(str(out)), zap
+    return json.loads(out.read_text()), check.main([str(out)]), zap
 
 
 def test_real_app_passes(good, monkeypatch, tmp_path):
@@ -111,7 +111,18 @@ def test_unrequested_page_and_other_host_fail(good, monkeypatch, tmp_path):
 
 
 def test_missing_record_fails(tmp_path):
-    assert check.main(str(tmp_path / "none.json")) == 1
+    path = str(tmp_path / "none.json")
+    assert check.main([path]) == 1
+    assert check.main(["--warn-only", path]) == 1
+
+
+def test_warn_only_reports_missing_pages_without_failing(good, monkeypatch, tmp_path, capsys):
+    msgs = [_msg(p, CHALLENGE if p == "/about" else r) for p, r in good.items()]
+    _run(monkeypatch, tmp_path, msgs)
+    capsys.readouterr()
+    assert check.main(["--warn-only", str(tmp_path / "cov.json")]) == 0
+    out = capsys.readouterr().out
+    assert "::warning::ZAP did not scan /about" in out and "::error::" not in out
 
 
 @pytest.mark.parametrize("host", [
