@@ -147,7 +147,15 @@ jobs:
               # comes later. For now, surface findings without blocking.
           else:
               print()
-              print("CLEAN: no high or medium findings")
+              # Only call it clean if ZAP saw our app (see .zap/hooks.py).
+              try:
+                  scanned = json.loads(Path('zap-coverage.json').read_text())['ok']
+              except (OSError, ValueError, KeyError):
+                  scanned = False
+              if scanned:
+                  print("CLEAN: no high or medium findings")
+              else:
+                  print("INCOMPLETE: no high or medium findings, but ZAP did not see every page")
           PY
           else
             echo "No JSON report produced - scan may have failed early"
@@ -176,3 +184,8 @@ jobs:
           name: zap-markdown-report
           path: report_md.md
           retention-days: 30
+
+      # Last, so the reports are uploaded even when this fails.
+      - name: Check that ZAP scanned our app
+        if: always()
+        run: python3 .zap/check_coverage.py zap-coverage.json
