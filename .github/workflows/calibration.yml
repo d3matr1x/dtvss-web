@@ -45,7 +45,9 @@ permissions:
 
 jobs:
   canonical-calibration:
-    name: Canonical (offline, must reproduce exactly)
+    # Must equal the required check in the protect-main ruleset, character for
+    # character, or every PR to main is blocked. Change both together.
+    name: Canonical (offline, must match patent exactly)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

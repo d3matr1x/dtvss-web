@@ -12,6 +12,14 @@
 #   - Baseline catches 80% of what an automated scanner finds anyway:
 #     missing security headers, exposed admin paths, info disclosure.
 #
+# Two scans, same rules and hook (.zap/):
+#   - localhost: the app built from this commit, inside the runner. This is
+#     the scan of our pages. It fails if any seeded page was not scanned.
+#   - edge: https://dtvss.io through Cloudflare. Checks what the edge
+#     returns. Cloudflare challenges ZAP (run 53134938280, 2027-01-01), so
+#     missing pages only warn here. It still fails if ZAP left no record.
+#   The localhost scan is plain HTTP, so HSTS is only checked at the edge.
+#
 # Cadence:
 #   - Nightly at 04:00 UTC (low-traffic window for AU users)
 #   - On manual dispatch (workflow_dispatch) for ad-hoc verification
@@ -53,20 +61,74 @@ permissions:
 
 jobs:
   zap-baseline:
-    name: ZAP Baseline Scan
+    name: ZAP Baseline Scan (${{ matrix.scan }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The action finds its tracking issue by searching for the words in
+          # issue_title, not the exact title. Keep the two titles distinct, or
+          # one scan could update or close the other's issue.
+          - scan: edge
+            issue_title: 'ZAP Scan Baseline Report'  # issue #91
+            artifact_suffix: ''
+            coverage_args: '--warn-only'
+          - scan: localhost
+            issue_title: 'DTVSS localhost DAST alerts'
+            artifact_suffix: '-localhost'
+            coverage_args: ''
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Determine target URL
         id: target
+        env:
+          SCAN: ${{ matrix.scan }}
+          INPUT_URL: ${{ github.event.inputs.target_url }}
         run: |
-          if [ -n "${{ github.event.inputs.target_url }}" ]; then
-            echo "url=${{ github.event.inputs.target_url }}" >> "$GITHUB_OUTPUT"
+          if [ "$SCAN" = localhost ]; then
+            url=http://127.0.0.1:8080
           else
-            echo "url=https://dtvss.io" >> "$GITHUB_OUTPUT"
+            url="${INPUT_URL:-https://dtvss.io}"
           fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # Same local setup as dast-scan.yml: no Flask-Limiter, Turnstile
+      # enforcement or origin guard, so the scan is not throttled or blocked.
+      - name: Set up Python
+        if: matrix.scan == 'localhost'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install app (without Flask-Limiter)
+        if: matrix.scan == 'localhost'
+        run: |
+          python -m pip install -q -r requirements.txt
+          python -m pip uninstall -y -q flask-limiter
+
+      - name: Start app on localhost
+        if: matrix.scan == 'localhost'
+        env:
+          TARGET: ${{ steps.target.outputs.url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/data"
+          DTVSS_DATA_DIR="$RUNNER_TEMP/data" nohup gunicorn app:app \
+            --bind 127.0.0.1:8080 --workers 4 --timeout 30 \
+            --limit-request-line 2048 --limit-request-fields 50 \
+            > "$RUNNER_TEMP/app.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf "$TARGET/health" >/dev/null && exit 0
+            sleep 2
+          done
+          echo "::error::app did not start"
+          cat "$RUNNER_TEMP/app.log"
+          exit 1
 
       - name: Run ZAP baseline scan
         # Pinned to immutable commit SHA (v0.15.0, released 2025-10-24).
@@ -98,6 +160,8 @@ jobs:
           # Fail action on these severities or worse:
           fail_action: false  # don't fail the workflow yet, just log
           token: ${{ secrets.GITHUB_TOKEN }}
+          issue_title: ${{ matrix.issue_title }}
+          artifact_name: zap_scan${{ matrix.artifact_suffix }}
 
       - name: Parse ZAP JSON report
         if: always()
@@ -147,7 +211,15 @@ jobs:
               # comes later. For now, surface findings without blocking.
           else:
               print()
-              print("CLEAN: no high or medium findings")
+              # Only call it clean if ZAP saw our app (see .zap/hooks.py).
+              try:
+                  scanned = json.loads(Path('zap-coverage.json').read_text())['ok']
+              except (OSError, ValueError, KeyError):
+                  scanned = False
+              if scanned:
+                  print("CLEAN: no high or medium findings")
+              else:
+                  print("INCOMPLETE: no high or medium findings, but ZAP did not see every page")
           PY
           else
             echo "No JSON report produced - scan may have failed early"
@@ -157,7 +229,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: zap-html-report
+          name: zap-html-report${{ matrix.artifact_suffix }}
           path: report_html.html
           retention-days: 30
 
@@ -165,7 +237,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: zap-json-report
+          name: zap-json-report${{ matrix.artifact_suffix }}
           path: report_json.json
           retention-days: 30
 
@@ -173,6 +245,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: zap-markdown-report
+          name: zap-markdown-report${{ matrix.artifact_suffix }}
           path: report_md.md
           retention-days: 30
+
+      # Last, so the reports are uploaded even when this fails.
+      - name: Check that ZAP scanned our app
+        if: always()
+        run: python3 .zap/check_coverage.py ${{ matrix.coverage_args }} zap-coverage.json
